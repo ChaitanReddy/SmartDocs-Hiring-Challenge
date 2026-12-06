@@ -13,10 +13,25 @@ class ProcessingStatus(str, Enum):
     EXTRACTION_ERROR = "Extraction Error"
 
 
+class ProcessingOutcome(str, Enum):
+    EXTRACTED = "extracted"
+    PARTIAL = "partial"
+    EXTRACTION_FAILED = "extraction_failed"
+    UNSUPPORTED_DOCUMENT = "unsupported_document"
+    NOT_AN_INVOICE = "not_an_invoice"
+
+
 class IssueSeverity(str, Enum):
     HIGH = "high"
     MEDIUM = "medium"
     LOW = "low"
+
+
+class ValidationCheckStatus(str, Enum):
+    PASSED = "passed"
+    WARNING = "warning"
+    FAILED = "failed"
+    NOT_CHECKABLE = "not_checkable"
 
 
 class DuplicateType(str, Enum):
@@ -77,10 +92,15 @@ class ValidationIssue(BaseModel):
     code: str
     category: str  # required_field | financial | date | duplicate | confidence | extraction
     severity: IssueSeverity
+    check_status: ValidationCheckStatus = ValidationCheckStatus.FAILED
     message: str
     field_name: Optional[str] = None
+    expected_value: Optional[str] = None
+    actual_value: Optional[str] = None
+    recommended_action: Optional[str] = None
     resolved: bool = False
     resolved_at: Optional[datetime] = None
+    resolution_note: Optional[str] = None
 
 
 class DuplicateMatch(BaseModel):
@@ -91,11 +111,13 @@ class DuplicateMatch(BaseModel):
     matched_total_amount: Optional[float] = None
     duplicate_type: DuplicateType
     reason: str
+    matching_fields: List[str] = Field(default_factory=list)
     similarity_score: float = Field(ge=0.0, le=1.0)
 
 
 class AuditEntry(BaseModel):
     timestamp: datetime
+    actor: str = "system"  # "system" | "local_reviewer"
     action: str
     details: str
 
@@ -112,7 +134,9 @@ class InvoiceRecord(BaseModel):
     raw_text: Optional[str] = None
 
     status: ProcessingStatus = ProcessingStatus.NEEDS_ATTENTION
-    overall_confidence: float = 0.0
+    processing_outcome: ProcessingOutcome = ProcessingOutcome.EXTRACTED
+    document_type_reason: Optional[str] = None
+    overall_confidence: Optional[float] = 0.0
 
     # Original AI extraction preserved separately from clerk-corrected values
     original_extraction: Optional[ExtractedInvoiceData] = None
@@ -121,6 +145,9 @@ class InvoiceRecord(BaseModel):
     validation_issues: List[ValidationIssue] = Field(default_factory=list)
     duplicate_matches: List[DuplicateMatch] = Field(default_factory=list)
     duplicate_status: DuplicateType = DuplicateType.NONE
+    duplicate_resolved: bool = False
+    duplicate_resolution_note: Optional[str] = None
+    duplicate_resolved_at: Optional[datetime] = None
 
     extraction_error: Optional[str] = None
     verified_at: Optional[datetime] = None
@@ -141,9 +168,12 @@ class InvoiceSummary(BaseModel):
     currency: Optional[str] = None
     total_amount: Optional[float] = None
     status: ProcessingStatus
-    overall_confidence: float
+    processing_outcome: ProcessingOutcome = ProcessingOutcome.EXTRACTED
+    overall_confidence: Optional[float] = 0.0
     duplicate_status: DuplicateType
+    duplicate_resolved: bool = False
     unresolved_issues_count: int
+    failed_checks_count: int = 0
     extraction_error: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -155,6 +185,12 @@ class InvoiceUpdateRequest(BaseModel):
 
 class ResolveIssueRequest(BaseModel):
     resolved: bool = True
+    note: Optional[str] = None
+
+
+class ResolveDuplicateRequest(BaseModel):
+    resolved: bool = True
+    note: str = Field(..., min_length=3)
 
 
 class VerifyInvoiceRequest(BaseModel):
@@ -168,8 +204,12 @@ class DashboardStats(BaseModel):
     ready_for_review: int
     verified_invoices: int
     potential_duplicates: int
+    exact_duplicates: int = 0
+    potential_only_duplicates: int = 0
     extraction_errors: int
     total_value_processed: float
+    total_value_excluding_duplicates: float = 0.0
     status_distribution: List[Dict[str, Any]]
     activity_by_date: List[Dict[str, Any]]
     recent_invoices: List[InvoiceSummary]
+    attention_invoices: List[InvoiceSummary] = Field(default_factory=list)

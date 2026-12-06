@@ -2,6 +2,7 @@ import type {
   DashboardStats,
   DuplicateType,
   ExtractedInvoiceData,
+  HealthInfo,
   InvoiceRecord,
   InvoiceSummary,
   ProcessingStatus,
@@ -26,12 +27,7 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return res.json();
 }
 
-export async function getHealth(): Promise<{
-  status: string;
-  ai_configured: boolean;
-  llm_model: string;
-  max_upload_size_mb: number;
-}> {
+export async function getHealth(): Promise<HealthInfo> {
   const res = await fetch(`${API_BASE}/health`);
   return handleResponse(res);
 }
@@ -95,10 +91,6 @@ export function getInvoicePageUrl(invoiceId: string, pageNumber: number): string
   return `${API_BASE}/invoices/${invoiceId}/page/${pageNumber}`;
 }
 
-export function getInvoiceFileUrl(invoiceId: string): string {
-  return `${API_BASE}/invoices/${invoiceId}/file`;
-}
-
 export async function updateInvoice(
   invoiceId: string,
   extracted_data: ExtractedInvoiceData
@@ -114,12 +106,26 @@ export async function updateInvoice(
 export async function resolveIssue(
   invoiceId: string,
   issueId: string,
-  resolved: boolean
+  resolved: boolean,
+  note?: string
 ): Promise<InvoiceRecord> {
   const res = await fetch(`${API_BASE}/invoices/${invoiceId}/issues/${issueId}/resolve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ resolved }),
+    body: JSON.stringify({ resolved, note: note || null }),
+  });
+  return handleResponse(res);
+}
+
+export async function resolveDuplicate(
+  invoiceId: string,
+  resolved: boolean,
+  note: string
+): Promise<InvoiceRecord> {
+  const res = await fetch(`${API_BASE}/invoices/${invoiceId}/duplicates/resolve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resolved, note }),
   });
   return handleResponse(res);
 }

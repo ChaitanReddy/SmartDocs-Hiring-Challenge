@@ -22,6 +22,7 @@ import { UploadView } from './components/UploadView';
 import type {
   DashboardStats,
   DuplicateType,
+  HealthInfo,
   InvoiceRecord,
   InvoiceSummary,
   ProcessingStatus,
@@ -33,12 +34,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<Tab>('dashboard');
   const [selectedInvoice, setSelectedInvoice] = useState<InvoiceRecord | null>(null);
 
-  const [health, setHealth] = useState<{
-    status: string;
-    ai_configured: boolean;
-    llm_model: string;
-    max_upload_size_mb: number;
-  } | null>(null);
+  const [health, setHealth] = useState<HealthInfo | null>(null);
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
@@ -139,6 +135,19 @@ export function App() {
     }
   };
 
+  const handleNavigateFiltered = (opts: {
+    tab: 'invoices' | 'review';
+    status?: ProcessingStatus | '';
+    duplicate?: DuplicateType | '';
+  }) => {
+    setSelectedInvoice(null);
+    setPage(1);
+    setSearch('');
+    setStatusFilter(opts.status ?? '');
+    setDuplicateFilter(opts.duplicate ?? '');
+    setActiveTab(opts.tab);
+  };
+
   const navItems: { id: Tab; label: string; icon: React.ElementType }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'invoices', label: 'Invoices', icon: FileSpreadsheet },
@@ -146,6 +155,25 @@ export function App() {
     { id: 'review', label: 'Review Required', icon: AlertTriangle },
     { id: 'settings', label: 'Settings / About', icon: Settings },
   ];
+
+  const aiBadge = () => {
+    if (!health) {
+      return { cls: 'bg-rose-50 text-rose-700', dot: 'bg-rose-500', text: 'Backend Offline' };
+    }
+    if (!health.ai_configured) {
+      return { cls: 'bg-amber-50 text-amber-800', dot: 'bg-amber-500', text: 'AI Key Not Set' };
+    }
+    if (health.ai_reachable) {
+      return { cls: 'bg-emerald-50 text-emerald-700', dot: 'bg-emerald-500', text: 'Gemini Ready' };
+    }
+    return {
+      cls: 'bg-rose-50 text-rose-700',
+      dot: 'bg-rose-500',
+      text: health.ai_status_label === 'quota_exceeded' ? 'Gemini Quota Limit' : 'Gemini Unreachable',
+    };
+  };
+
+  const badge = aiBadge();
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
@@ -173,7 +201,7 @@ export function App() {
                   setPage(1);
                   setActiveTab(item.id);
                 }}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition ${
+                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
                   active
                     ? 'bg-indigo-50 text-indigo-700'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -197,18 +225,10 @@ export function App() {
           </h1>
           <div className="flex items-center gap-3 text-xs text-slate-500">
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
-                health?.ai_configured
-                  ? 'bg-emerald-50 text-emerald-700'
-                  : 'bg-amber-50 text-amber-800'
-              }`}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${badge.cls}`}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  health?.ai_configured ? 'bg-emerald-500' : 'bg-amber-500'
-                }`}
-              />
-              {health?.ai_configured ? 'AI Ready' : 'AI Key Not Set'}
+              <span className={`h-1.5 w-1.5 rounded-full ${badge.dot}`} />
+              {badge.text}
             </span>
           </div>
         </header>
@@ -220,6 +240,10 @@ export function App() {
               onBack={() => setSelectedInvoice(null)}
               onUpdated={(updated) => setSelectedInvoice(updated)}
               onViewInvoice={handleOpenInvoice}
+              onNavigateUpload={() => {
+                setSelectedInvoice(null);
+                setActiveTab('upload');
+              }}
             />
           ) : activeTab === 'dashboard' ? (
             <DashboardView
@@ -227,6 +251,7 @@ export function App() {
               loading={statsLoading}
               onNavigateUpload={() => setActiveTab('upload')}
               onViewInvoice={handleOpenInvoice}
+              onNavigateFiltered={handleNavigateFiltered}
             />
           ) : activeTab === 'upload' ? (
             <UploadView
@@ -267,7 +292,7 @@ export function App() {
           ) : activeTab === 'review' ? (
             <InvoicesListView
               title="Review Required"
-              subtitle="Invoices flagged with missing fields, financial mismatches, or potential duplicates."
+              subtitle="Invoices flagged with missing fields, financial mismatches, or unresolved duplicates."
               invoices={invoices}
               total={totalInvoices}
               page={page}

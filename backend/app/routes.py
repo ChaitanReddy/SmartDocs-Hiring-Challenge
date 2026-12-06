@@ -3,7 +3,6 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
@@ -15,19 +14,31 @@ from .models import (
     AuditEntry,
     DashboardStats,
     DuplicateType,
-    ExtractedInvoiceData,
     InvoiceRecord,
     InvoiceSummary,
     InvoiceUpdateRequest,
+    IssueSeverity,
+    ProcessingOutcome,
     ProcessingStatus,
+    ResolveDuplicateRequest,
     ResolveIssueRequest,
+    ValidationCheckStatus,
     VerifyInvoiceRequest,
 )
-from .services.ai_extractor import AIExtractionError, extract_invoice_with_ai
+from .services.ai_extractor import (
+    AIExtractionError,
+    NonInvoiceDocumentError,
+    check_gemini_health,
+    extract_invoice_with_ai,
+)
 from .services.document_extractor import extract_document_text, render_pdf_page_png
 from .services.duplicate_detector import detect_duplicates
 from .services.upload_handler import validate_and_save_upload
-from .services.validation_engine import determine_status, validate_invoice
+from .services.validation_engine import (
+    determine_processing_outcome,
+    determine_status,
+    validate_invoice,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -44,6 +55,11 @@ def get_repo(settings: Settings = Depends(get_settings)) -> InvoiceRepository:
 
 def _to_summary(rec: InvoiceRecord) -> InvoiceSummary:
     unresolved = sum(1 for i in rec.validation_issues if not i.resolved)
+    failed = sum(
+        1
+        for i in rec.validation_issues
+        if not i.resolved and i.check_status == ValidationCheckStatus.FAILED
+    )
     return InvoiceSummary(
         id=rec.id,
         filename=rec.filename,
@@ -54,9 +70,12 @@ def _to_summary(rec: InvoiceRecord) -> InvoiceSummary:
         currency=rec.extracted_data.currency.value,
         total_amount=rec.extracted_data.total_amount.value,
         status=rec.status,
+        processing_outcome=rec.processing_outcome,
         overall_confidence=rec.overall_confidence,
         duplicate_status=rec.duplicate_status,
+        duplicate_resolved=rec.duplicate_resolved,
         unresolved_issues_count=unresolved,
+        failed_checks_count=failed,
         extraction_error=rec.extraction_error,
         created_at=rec.created_at,
         updated_at=rec.updated_at,
@@ -65,9 +84,13 @@ def _to_summary(rec: InvoiceRecord) -> InvoiceSummary:
 
 @router.get("/health")
 def health_check(settings: Settings = Depends(get_settings)):
+    gemini_status = check_gemini_health(settings)
     return {
         "status": "ok",
-        "ai_configured": bool(settings.gemini_api_key),
+        "ai_configured": gemini_status["configured"],
+        "ai_reachable": gemini_status["reachable"],
+        "ai_status_label": gemini_status["status_label"],
+        "ai_error_detail": gemini_status["error_detail"],
         "llm_model": settings.gemini_model,
         "max_upload_size_mb": settings.max_upload_size_mb,
     }
@@ -76,24 +99,43 @@ def health_check(settings: Settings = Depends(get_settings)):
 @router.get("/dashboard", response_model=DashboardStats)
 def get_dashboard_stats(repo: InvoiceRepository = Depends(get_repo)):
     records = repo.list_all()
+    valid_records = [
+        r
+        for r in records
+        if r.processing_outcome
+        not in (
+            ProcessingOutcome.NOT_AN_INVOICE,
+            ProcessingOutcome.EXTRACTION_FAILED,
+            ProcessingOutcome.UNSUPPORTED_DOCUMENT,
+        )
+    ]
+
     total = len(records)
     needs_attention = sum(1 for r in records if r.status == ProcessingStatus.NEEDS_ATTENTION)
     ready_for_review = sum(1 for r in records if r.status == ProcessingStatus.READY_FOR_REVIEW)
     verified = sum(1 for r in records if r.status == ProcessingStatus.VERIFIED)
     extraction_errors = sum(1 for r in records if r.status == ProcessingStatus.EXTRACTION_ERROR)
-    potential_duplicates = sum(1 for r in records if r.duplicate_status != DuplicateType.NONE)
+
+    exact_duplicates = sum(1 for r in valid_records if r.duplicate_status == DuplicateType.EXACT)
+    potential_only_duplicates = sum(
+        1 for r in valid_records if r.duplicate_status == DuplicateType.POTENTIAL
+    )
+    potential_duplicates = exact_duplicates + potential_only_duplicates
 
     total_value = 0.0
-    for r in records:
+    total_value_excl_dups = 0.0
+    for r in valid_records:
         val = r.extracted_data.total_amount.value
         if isinstance(val, (int, float)):
             total_value += float(val)
+            if r.duplicate_status == DuplicateType.NONE:
+                total_value_excl_dups += float(val)
 
     status_distribution = [
         {"name": "Ready for Review", "value": ready_for_review},
         {"name": "Needs Attention", "value": needs_attention},
         {"name": "Verified", "value": verified},
-        {"name": "Extraction Error", "value": extraction_errors},
+        {"name": "Extraction / Doc Error", "value": extraction_errors},
     ]
 
     date_counts: dict[str, int] = defaultdict(int)
@@ -105,6 +147,11 @@ def get_dashboard_stats(repo: InvoiceRepository = Depends(get_repo)):
     ]
 
     recent = [_to_summary(r) for r in records[:8]]
+    attention = [
+        _to_summary(r)
+        for r in records
+        if r.status == ProcessingStatus.NEEDS_ATTENTION
+    ][:6]
 
     return DashboardStats(
         total_invoices=total,
@@ -113,11 +160,15 @@ def get_dashboard_stats(repo: InvoiceRepository = Depends(get_repo)):
         ready_for_review=ready_for_review,
         verified_invoices=verified,
         potential_duplicates=potential_duplicates,
+        exact_duplicates=exact_duplicates,
+        potential_only_duplicates=potential_only_duplicates,
         extraction_errors=extraction_errors,
         total_value_processed=round(total_value, 2),
+        total_value_excluding_duplicates=round(total_value_excl_dups, 2),
         status_distribution=status_distribution,
         activity_by_date=activity_by_date,
         recent_invoices=recent,
+        attention_invoices=attention,
     )
 
 
@@ -134,11 +185,35 @@ async def upload_invoice(
     now = datetime.now(timezone.utc)
     invoice_id = uuid.uuid4().hex[:12]
 
+    audit: List[AuditEntry] = [
+        AuditEntry(
+            timestamp=now,
+            actor="local_reviewer",
+            action="uploaded",
+            details=f"Uploaded '{original_name}' ({file_size} bytes).",
+        )
+    ]
+
     # Step 2 & 3: Extract text (PDF text or OCR)
     try:
         raw_text, method, page_count, ocr_conf = extract_document_text(file_path)
+        audit.append(
+            AuditEntry(
+                timestamp=datetime.now(timezone.utc),
+                actor="system",
+                action="text_extracted",
+                details=f"Extracted text via {method} across {page_count} page(s).",
+            )
+        )
     except ValueError as exc:
-        # Corrupted or unreadable document
+        audit.append(
+            AuditEntry(
+                timestamp=datetime.now(timezone.utc),
+                actor="system",
+                action="extraction_failed",
+                details=str(exc),
+            )
+        )
         record = InvoiceRecord(
             id=invoice_id,
             filename=original_name,
@@ -147,9 +222,11 @@ async def upload_invoice(
             mime_type=mime_type,
             page_count=1,
             extraction_method="failed",
+            overall_confidence=None,
+            processing_outcome=ProcessingOutcome.EXTRACTION_FAILED,
             status=ProcessingStatus.EXTRACTION_ERROR,
             extraction_error=str(exc),
-            audit_log=[AuditEntry(timestamp=now, action="upload_failed", details=str(exc))],
+            audit_log=audit,
             created_at=now,
             updated_at=now,
         )
@@ -159,7 +236,23 @@ async def upload_invoice(
     # Step 4 & 5: AI extraction
     try:
         extracted = await extract_invoice_with_ai(raw_text, settings)
-    except AIExtractionError as exc:
+        audit.append(
+            AuditEntry(
+                timestamp=datetime.now(timezone.utc),
+                actor="system",
+                action="ai_extraction_completed",
+                details=f"Structured extraction completed using {settings.gemini_model}.",
+            )
+        )
+    except NonInvoiceDocumentError as exc:
+        audit.append(
+            AuditEntry(
+                timestamp=datetime.now(timezone.utc),
+                actor="system",
+                action="non_invoice_rejected",
+                details=str(exc),
+            )
+        )
         record = InvoiceRecord(
             id=invoice_id,
             filename=original_name,
@@ -170,9 +263,41 @@ async def upload_invoice(
             extraction_method=method,
             ocr_confidence=ocr_conf,
             raw_text=raw_text,
+            overall_confidence=None,
+            processing_outcome=ProcessingOutcome.NOT_AN_INVOICE,
+            document_type_reason=str(exc),
             status=ProcessingStatus.EXTRACTION_ERROR,
             extraction_error=str(exc),
-            audit_log=[AuditEntry(timestamp=now, action="ai_extraction_failed", details=str(exc))],
+            audit_log=audit,
+            created_at=now,
+            updated_at=now,
+        )
+        repo.save(record)
+        return record
+    except AIExtractionError as exc:
+        audit.append(
+            AuditEntry(
+                timestamp=datetime.now(timezone.utc),
+                actor="system",
+                action="ai_extraction_failed",
+                details=str(exc),
+            )
+        )
+        record = InvoiceRecord(
+            id=invoice_id,
+            filename=original_name,
+            stored_filename=stored_filename,
+            file_size=file_size,
+            mime_type=mime_type,
+            page_count=page_count,
+            extraction_method=method,
+            ocr_confidence=ocr_conf,
+            raw_text=raw_text,
+            overall_confidence=None,
+            processing_outcome=ProcessingOutcome.EXTRACTION_FAILED,
+            status=ProcessingStatus.EXTRACTION_ERROR,
+            extraction_error=str(exc),
+            audit_log=audit,
             created_at=now,
             updated_at=now,
         )
@@ -181,6 +306,15 @@ async def upload_invoice(
 
     # Step 6: Deterministic validation
     issues, overall_conf = validate_invoice(extracted, ocr_confidence=ocr_conf)
+    outcome = determine_processing_outcome(extracted)
+    audit.append(
+        AuditEntry(
+            timestamp=datetime.now(timezone.utc),
+            actor="system",
+            action="validation_completed",
+            details=f"Validation completed with {len(issues)} finding(s).",
+        )
+    )
 
     record = InvoiceRecord(
         id=invoice_id,
@@ -192,27 +326,31 @@ async def upload_invoice(
         extraction_method=method,
         ocr_confidence=ocr_conf,
         raw_text=raw_text,
+        processing_outcome=outcome,
         original_extraction=extracted.model_copy(deep=True),
         extracted_data=extracted,
         validation_issues=issues,
         overall_confidence=overall_conf,
-        audit_log=[
-            AuditEntry(
-                timestamp=now,
-                action="uploaded_and_extracted",
-                details=f"Extracted via {method} ({page_count} page(s)).",
-            )
-        ],
+        audit_log=audit,
         created_at=now,
         updated_at=now,
     )
 
-    # Step 7: Duplicate detection
+    # Step 7: Duplicate detection (never downgrades an already-verified original invoice)
     existing = repo.list_all()
     dup_matches, dup_status = detect_duplicates(record, existing)
     record.duplicate_matches = dup_matches
     record.duplicate_status = dup_status
-    record.status = determine_status(issues, dup_matches)
+    if dup_matches:
+        record.audit_log.append(
+            AuditEntry(
+                timestamp=datetime.now(timezone.utc),
+                actor="system",
+                action="duplicate_identified",
+                details=f"Flagged as {dup_status.value} duplicate against {len(dup_matches)} existing invoice(s).",
+            )
+        )
+    record.status = determine_status(issues, dup_matches, duplicate_resolved=False)
 
     repo.save(record)
     return record
@@ -242,6 +380,7 @@ async def retry_extraction(
             record.ocr_confidence = ocr_conf
         except ValueError as exc:
             record.extraction_error = str(exc)
+            record.processing_outcome = ProcessingOutcome.EXTRACTION_FAILED
             record.status = ProcessingStatus.EXTRACTION_ERROR
             record.updated_at = now
             repo.save(record)
@@ -249,12 +388,24 @@ async def retry_extraction(
 
     try:
         extracted = await extract_invoice_with_ai(record.raw_text, settings)
-    except AIExtractionError as exc:
+    except NonInvoiceDocumentError as exc:
         record.extraction_error = str(exc)
+        record.document_type_reason = str(exc)
+        record.processing_outcome = ProcessingOutcome.NOT_AN_INVOICE
         record.status = ProcessingStatus.EXTRACTION_ERROR
         record.updated_at = now
         record.audit_log.append(
-            AuditEntry(timestamp=now, action="retry_failed", details=str(exc))
+            AuditEntry(timestamp=now, actor="system", action="non_invoice_rejected", details=str(exc))
+        )
+        repo.save(record)
+        return record
+    except AIExtractionError as exc:
+        record.extraction_error = str(exc)
+        record.processing_outcome = ProcessingOutcome.EXTRACTION_FAILED
+        record.status = ProcessingStatus.EXTRACTION_ERROR
+        record.updated_at = now
+        record.audit_log.append(
+            AuditEntry(timestamp=now, actor="system", action="retry_failed", details=str(exc))
         )
         repo.save(record)
         return record
@@ -264,15 +415,18 @@ async def retry_extraction(
     record.extracted_data = extracted
     record.validation_issues = issues
     record.overall_confidence = overall_conf
+    record.processing_outcome = determine_processing_outcome(extracted)
     record.extraction_error = None
+    record.document_type_reason = None
 
     dup_matches, dup_status = detect_duplicates(record, repo.list_all())
     record.duplicate_matches = dup_matches
     record.duplicate_status = dup_status
-    record.status = determine_status(issues, dup_matches)
+    record.duplicate_resolved = False
+    record.status = determine_status(issues, dup_matches, duplicate_resolved=False)
     record.updated_at = now
     record.audit_log.append(
-        AuditEntry(timestamp=now, action="retry_succeeded", details="AI extraction succeeded on retry.")
+        AuditEntry(timestamp=now, actor="system", action="retry_succeeded", details="AI extraction succeeded on retry.")
     )
     repo.save(record)
     return record
@@ -406,26 +560,53 @@ def update_invoice(
         raise HTTPException(status_code=404, detail="Invoice not found.")
 
     now = datetime.now(timezone.utc)
-    record.extracted_data = payload.extracted_data
+    old_data = record.extracted_data
+    new_data = payload.extracted_data
+
+    # Record per-field edits in audit log
+    changed_fields = []
+    scalar_fields = [
+        "vendor_name", "vendor_address", "vendor_contact",
+        "invoice_number", "invoice_date", "due_date", "po_number", "currency",
+        "subtotal", "tax_amount", "discount", "total_amount", "amount_due",
+        "payment_terms", "bank_details", "other_references",
+    ]
+    for fname in scalar_fields:
+        old_val = getattr(old_data, fname).value
+        new_val = getattr(new_data, fname).value
+        if old_val != new_val:
+            changed_fields.append(f"{fname}: '{old_val}' -> '{new_val}'")
+
+    record.extracted_data = new_data
     issues, overall_conf = validate_invoice(
         record.extracted_data, ocr_confidence=record.ocr_confidence
     )
     record.validation_issues = issues
     record.overall_confidence = overall_conf
+    record.processing_outcome = determine_processing_outcome(record.extracted_data)
 
     dup_matches, dup_status = detect_duplicates(record, repo.list_all())
     record.duplicate_matches = dup_matches
     record.duplicate_status = dup_status
+    if not dup_matches:
+        record.duplicate_resolved = False
 
-    # Editing resets Verified back to Ready for Review / Needs Attention so clerk re-confirms
-    record.status = determine_status(issues, dup_matches, current_status=None)
+    record.status = determine_status(
+        issues, dup_matches, duplicate_resolved=record.duplicate_resolved, current_status=None
+    )
     record.verified_at = None
     record.updated_at = now
+    detail_msg = (
+        f"Edited fields: {', '.join(changed_fields)}."
+        if changed_fields
+        else "Saved extracted fields and re-ran validation."
+    )
     record.audit_log.append(
         AuditEntry(
             timestamp=now,
+            actor="local_reviewer",
             action="fields_updated",
-            details="Clerk updated extracted fields; validation and duplicate checks re-run.",
+            details=detail_msg,
         )
     )
     repo.save(record)
@@ -447,8 +628,15 @@ def resolve_issue(
     found = False
     for issue in record.validation_issues:
         if issue.id == issue_id:
+            # Safeguard: Missing required fields cannot be dismissed without supplying a value
+            if payload.resolved and issue.code.startswith("missing_"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required fields cannot be dismissed. Please enter the missing value and click Save & Revalidate.",
+                )
             issue.resolved = payload.resolved
             issue.resolved_at = now if payload.resolved else None
+            issue.resolution_note = payload.note
             found = True
             break
 
@@ -456,14 +644,53 @@ def resolve_issue(
         raise HTTPException(status_code=404, detail="Validation issue not found.")
 
     record.status = determine_status(
-        record.validation_issues, record.duplicate_matches, current_status=record.status
+        record.validation_issues,
+        record.duplicate_matches,
+        duplicate_resolved=record.duplicate_resolved,
+        current_status=record.status,
     )
     record.updated_at = now
     record.audit_log.append(
         AuditEntry(
             timestamp=now,
+            actor="local_reviewer",
             action="issue_resolved" if payload.resolved else "issue_reopened",
-            details=f"Issue '{issue_id}' marked as {'resolved' if payload.resolved else 'unresolved'}.",
+            details=f"Issue '{issue_id}' marked as {'resolved' if payload.resolved else 'unresolved'}. Note: {payload.note or 'None'}",
+        )
+    )
+    repo.save(record)
+    return record
+
+
+@router.post("/invoices/{invoice_id}/duplicates/resolve", response_model=InvoiceRecord)
+def resolve_duplicate(
+    invoice_id: str,
+    payload: ResolveDuplicateRequest,
+    repo: InvoiceRepository = Depends(get_repo),
+):
+    record = repo.get_by_id(invoice_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    if not record.duplicate_matches:
+        raise HTTPException(status_code=400, detail="No duplicate matches to resolve.")
+
+    now = datetime.now(timezone.utc)
+    record.duplicate_resolved = payload.resolved
+    record.duplicate_resolution_note = payload.note.strip() if payload.resolved else None
+    record.duplicate_resolved_at = now if payload.resolved else None
+    record.status = determine_status(
+        record.validation_issues,
+        record.duplicate_matches,
+        duplicate_resolved=record.duplicate_resolved,
+        current_status=record.status,
+    )
+    record.updated_at = now
+    record.audit_log.append(
+        AuditEntry(
+            timestamp=now,
+            actor="local_reviewer",
+            action="duplicate_resolved" if payload.resolved else "duplicate_reopened",
+            details=f"Duplicate status ({record.duplicate_status.value}) {'resolved' if payload.resolved else 'reopened'}. Explanation: {payload.note}",
         )
     )
     repo.save(record)
@@ -480,10 +707,41 @@ def verify_invoice(
     if not record:
         raise HTTPException(status_code=404, detail="Invoice not found.")
 
-    if record.status == ProcessingStatus.EXTRACTION_ERROR:
+    if record.status == ProcessingStatus.EXTRACTION_ERROR or record.processing_outcome in (
+        ProcessingOutcome.NOT_AN_INVOICE,
+        ProcessingOutcome.EXTRACTION_FAILED,
+        ProcessingOutcome.UNSUPPORTED_DOCUMENT,
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Cannot verify an invoice with an extraction error.",
+            detail="Cannot verify a document with an extraction error or non-invoice classification.",
+        )
+
+    # Safeguard 1: Unresolved critical (HIGH / FAILED) validation issues block verification
+    unresolved_high = [
+        i for i in record.validation_issues if not i.resolved and i.severity == IssueSeverity.HIGH
+    ]
+    if unresolved_high:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot verify: {len(unresolved_high)} critical validation issue(s) remain unresolved ({unresolved_high[0].message}).",
+        )
+
+    # Safeguard 2: Unresolved exact or potential duplicate blocks verification
+    if record.duplicate_matches and not record.duplicate_resolved:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot verify: This invoice is flagged as an unresolved {record.duplicate_status.value} duplicate. Resolve the duplicate relationship with an explanation first.",
+        )
+
+    # Safeguard 3: Any unresolved medium warning requires a verification note
+    unresolved_medium = [
+        i for i in record.validation_issues if not i.resolved and i.severity == IssueSeverity.MEDIUM
+    ]
+    if unresolved_medium and not (payload.note and payload.note.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a verification note explaining why the warning(s) are accepted.",
         )
 
     now = datetime.now(timezone.utc)
@@ -494,8 +752,9 @@ def verify_invoice(
     record.audit_log.append(
         AuditEntry(
             timestamp=now,
+            actor="local_reviewer",
             action="verified",
-            details=f"Clerk confirmed verification within SmartDocs. Note: {payload.note or 'None'}",
+            details=f"Local reviewer confirmed verification within SmartDocs. Note: {payload.note or 'None'}",
         )
     )
     repo.save(record)

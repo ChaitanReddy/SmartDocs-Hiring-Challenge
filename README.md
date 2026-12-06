@@ -29,10 +29,12 @@ Questions I would still ask the council's accounts team:
 ## What I built and how to run it
 
 ### Features
-- **Dashboard:** Live KPIs (total processed, awaiting review, verified, duplicates, extraction errors, total value), Recharts status distribution & activity charts, recent invoices table, and empty state.
-- **Upload & Processing Pipeline:** File type/size/magic-byte validation, PDF text extraction (PyMuPDF), OCR fallback (Tesseract via `pytesseract` if installed), modular AI extraction, deterministic validation, and duplicate detection.
-- **Invoice Management:** Search by vendor/invoice/filename, filter by status and duplicate state, sort by date/amount, pagination, and delete with confirmation.
-- **Invoice Details & Verification:** Split-screen document preview (with multi-page PDF navigation and raw text toggle), editable extracted fields with confidence & source evidence, validation issue resolution, duplicate match inspection, and human verification.
+- **Dashboard:** Clickable KPI cards (total uploads, awaiting review, verified, exact & potential duplicates, processing/doc failures, total value excluding/including duplicates), Recharts status distribution & activity charts, Invoices Requiring Attention queue, and recent uploads.
+- **Upload & Processing Pipeline:** Multi-file drag-and-drop upload queue, file type/size/magic-byte validation, local PDF text extraction (PyMuPDF) with OCR fallback, Gemini document classification (rejecting non-invoices such as CVs) & structured extraction, deterministic validation, and duplicate detection.
+- **Invoice Management & Review Queue:** Search by vendor/invoice/filename, filter by status and duplicate state, sort by date/amount, separate Extraction Confidence, Validation Status, and Review Status columns, pagination, and delete with confirmation.
+- **Invoice Details, Verification & Audit Trail:** Sticky zoomable/scrollable document preview (with multi-page PDF navigation and raw text toggle), editable extracted fields with `Edited`/`Missing` badges, confidence & source evidence, `Passed`/`Warning`/`Failed`/`Not Checkable` validation checks, duplicate comparison & resolution with explanation, verification safeguards, and a chronological Audit Trail timeline.
+
+> **Prototype Disclaimer:** SmartDocs is a prototype application for demonstration purposes. It does **not** execute payments, connect to a live ERP, or replace an authorized financial approval process. Marking an invoice as `Verified` confirms data accuracy within SmartDocs only.
 
 ### Technology Stack
 - **Frontend:** React, TypeScript, Tailwind CSS v4, Lucide React, Recharts, Vite
@@ -113,7 +115,7 @@ SmartDocs Challenge/
 
 ## How I checked it works
 
-- Executed `backend/.venv/Scripts/python -m pytest -v`: **6/6 tests passed** covering valid invoices, missing required fields, financial mismatches, invalid date order, exact duplicates, and potential duplicates.
+- Executed `backend/.venv/Scripts/python -m pytest -v`: **9/9 tests passed** using an isolated temporary SQLite database, covering valid invoices, missing required fields (verifying no 100% confidence), financial mismatches, invalid date order, hyphenated month-name dates, exact & potential duplicates, verification safeguards (blocking unresolved exact duplicates and missing-field dismissal), edit revalidation, and audit trail logging.
 - Executed `npm run build` in `frontend/`: **TypeScript (`tsc -b`) and Vite production build succeeded with 0 errors**.
 - Generated 5 synthetic test invoices in `sample_invoices/` via `sample_invoices/generate_samples.py`.
 - See [VERIFICATION_LOG.md](file:///c:/Users/Chaitan/Desktop/SmartDocs%20Challenge/VERIFICATION_LOG.md) for the full verification table.

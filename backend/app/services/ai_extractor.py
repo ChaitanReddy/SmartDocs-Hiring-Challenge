@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from google import genai
 from google.genai import types
@@ -17,20 +18,35 @@ class AIExtractionError(Exception):
     """Raised when the AI extraction service is unavailable or returns invalid data."""
 
 
+class NonInvoiceDocumentError(Exception):
+    """Raised when an uploaded document is not recognized as a supplier invoice."""
+
+    def __init__(self, document_type: str, reason: str) -> None:
+        self.document_type = document_type
+        self.reason = reason
+        super().__init__(
+            f"Document was identified as '{document_type}' rather than a supplier invoice. {reason}"
+        )
+
+
 SYSTEM_PROMPT = """You are a precise financial document extraction assistant for a city council accounts team.
-Your job is to extract structured invoice data from raw invoice text.
+Your job is to first determine whether the document is a supplier invoice (or bill/tax invoice), and if so, extract structured invoice data from the raw text.
 
 STRICT RULES:
-1. NEVER invent, guess, or fabricate missing invoice information. If a field cannot be identified in the text, set "value": null and "missing": true.
-2. Preserve original invoice values exactly as they appear (dates in YYYY-MM-DD if clear, otherwise original string; numbers as floats without currency symbols).
-3. Do NOT assume a date is invoice_date or due_date without supporting label/context evidence.
-4. Do NOT confuse subtotal, tax_amount, discount, total_amount, and amount_due.
-5. Extract each line item individually.
-6. For every non-null field, provide a short verbatim "source_evidence" snippet from the invoice text and a "confidence" score between 0.0 and 1.0.
-7. Return ONLY valid JSON matching the exact schema below. No markdown fences, no commentary.
+1. Classify the document honestly: set "is_supplier_invoice": false if the document is a CV/resume, personal letter, academic paper, blank page, or other non-invoice document.
+2. NEVER invent, guess, or fabricate missing invoice information. If a field cannot be identified in the text, set "value": null, "confidence": null, and "missing": true.
+3. Preserve original invoice values exactly as they appear (dates in YYYY-MM-DD if clear, otherwise original string; numbers as floats without currency symbols).
+4. Do NOT assume a date is invoice_date or due_date without supporting label/context evidence.
+5. Do NOT confuse subtotal, tax_amount, discount, total_amount, and amount_due.
+6. Extract each line item individually.
+7. For every non-null field, provide a short verbatim "source_evidence" snippet from the invoice text and a "confidence" score between 0.0 and 1.0. If there is no supporting evidence, set confidence lower or null.
+8. Return ONLY valid JSON matching the exact schema below. No markdown fences, no commentary.
 
 JSON SCHEMA:
 {
+  "is_supplier_invoice": bool,
+  "document_type": string,
+  "classification_reason": string,
   "vendor_name": {"value": string|null, "confidence": float|null, "source_evidence": string|null, "missing": bool},
   "vendor_address": {"value": string|null, "confidence": float|null, "source_evidence": string|null, "missing": bool},
   "vendor_contact": {"value": string|null, "confidence": float|null, "source_evidence": string|null, "missing": bool},
@@ -64,25 +80,35 @@ JSON SCHEMA:
 def _coerce_field(raw: Any) -> ExtractedField:
     if isinstance(raw, dict):
         val = raw.get("value")
-        missing = raw.get("missing", val is None)
-        if val is None:
-            missing = True
-        conf = raw.get("confidence")
-        if conf is not None:
+        is_empty = val is None or (isinstance(val, str) and not val.strip())
+        missing = bool(raw.get("missing", is_empty)) or is_empty
+
+        evidence = raw.get("source_evidence")
+        if isinstance(evidence, str):
+            evidence = evidence.strip() or None
+
+        # Never report confidence for a missing field
+        conf = None
+        if not missing and raw.get("confidence") is not None:
             try:
-                conf = max(0.0, min(1.0, float(conf)))
+                conf = max(0.0, min(1.0, float(raw.get("confidence"))))
             except (TypeError, ValueError):
                 conf = None
+
+        # A field with no supporting evidence must not appear fully confident
+        if not missing and not evidence and conf is not None and conf > 0.75:
+            conf = 0.70
+
         return ExtractedField(
-            value=val,
+            value=None if is_empty else val,
             confidence=conf,
-            source_evidence=raw.get("source_evidence"),
-            missing=bool(missing),
-            requires_verification=bool(missing) or (conf is not None and conf < 0.75),
+            source_evidence=evidence,
+            missing=missing,
+            requires_verification=missing or (evidence is None) or (conf is not None and conf < 0.75),
         )
     if raw is None:
-        return ExtractedField(value=None, missing=True, requires_verification=True)
-    return ExtractedField(value=raw, missing=False, requires_verification=False)
+        return ExtractedField(value=None, confidence=None, missing=True, requires_verification=True)
+    return ExtractedField(value=raw, confidence=None, missing=False, requires_verification=True)
 
 
 def _to_float(val: Any) -> Optional[float]:
@@ -120,13 +146,13 @@ def parse_ai_response(raw_json: Dict[str, Any]) -> ExtractedInvoiceData:
     for name in field_names:
         kwargs[name] = _coerce_field(raw_json.get(name))
 
-    # Ensure numeric fields are floats if present
     for num_field in ("subtotal", "tax_amount", "discount", "total_amount", "amount_due"):
         f: ExtractedField = kwargs[num_field]
         if f.value is not None:
             parsed = _to_float(f.value)
             if parsed is None:
                 f.value = None
+                f.confidence = None
                 f.missing = True
                 f.requires_verification = True
             else:
@@ -154,7 +180,7 @@ def parse_ai_response(raw_json: Dict[str, Any]) -> ExtractedInvoiceData:
                     line_total=_to_float(item.get("line_total")),
                     confidence=conf,
                     source_evidence=item.get("source_evidence"),
-                    requires_verification=conf is not None and conf < 0.75,
+                    requires_verification=(conf is not None and conf < 0.75) or not item.get("source_evidence"),
                 )
             )
     kwargs["line_items"] = items
@@ -192,8 +218,13 @@ async def extract_invoice_with_ai(
             f"Gemini API timed out after {settings.gemini_timeout_seconds}s. Please retry."
         ) from exc
     except APIError as exc:
+        code = exc.code or 0
+        if code == 429:
+            raise AIExtractionError(
+                "Gemini API rate limit or quota exceeded (429). Please wait a moment and retry."
+            ) from exc
         raise AIExtractionError(
-            f"Gemini API error ({exc.code or 'unknown'}): {exc.message}. Please check your GEMINI_API_KEY and GEMINI_MODEL."
+            f"Gemini API error ({code or 'unknown'}): {exc.message}. Please check your GEMINI_API_KEY and GEMINI_MODEL."
         ) from exc
     except Exception as exc:
         raise AIExtractionError(
@@ -212,4 +243,63 @@ async def extract_invoice_with_ai(
             f"Gemini returned an invalid JSON format: {exc}"
         ) from exc
 
+    if not isinstance(parsed_json, dict):
+        raise AIExtractionError("Gemini response is not a JSON object.")
+
+    is_invoice = parsed_json.get("is_supplier_invoice", True)
+    if is_invoice is False:
+        doc_type = str(parsed_json.get("document_type") or "Non-invoice document")
+        reason = str(parsed_json.get("classification_reason") or "No supplier invoice structure detected.")
+        raise NonInvoiceDocumentError(doc_type, reason)
+
     return parse_ai_response(parsed_json)
+
+
+_health_cache: Tuple[float, Dict[str, Any]] | None = None
+
+
+def check_gemini_health(settings: Settings) -> Dict[str, Any]:
+    """
+    Checks Gemini configuration and reachability (cached for 60s) without exposing credentials.
+    Returns {configured, reachable, status_label, error_detail}.
+    """
+    global _health_cache
+    if not settings.gemini_api_key:
+        return {
+            "configured": False,
+            "reachable": False,
+            "status_label": "not_configured",
+            "error_detail": "GEMINI_API_KEY is not set in backend .env.",
+        }
+
+    now = time.time()
+    if _health_cache and (now - _health_cache[0]) < 60:
+        return _health_cache[1]
+
+    try:
+        client = genai.Client(api_key=settings.gemini_api_key)
+        client.models.get(model=settings.gemini_model)
+        result = {
+            "configured": True,
+            "reachable": True,
+            "status_label": "reachable",
+            "error_detail": None,
+        }
+    except APIError as exc:
+        label = "quota_exceeded" if exc.code == 429 else "provider_error"
+        result = {
+            "configured": True,
+            "reachable": False,
+            "status_label": label,
+            "error_detail": f"Gemini API returned {exc.code}: {exc.message}",
+        }
+    except Exception as exc:
+        result = {
+            "configured": True,
+            "reachable": False,
+            "status_label": "unreachable",
+            "error_detail": f"Unable to reach Gemini API: {exc}",
+        }
+
+    _health_cache = (now, result)
+    return result
