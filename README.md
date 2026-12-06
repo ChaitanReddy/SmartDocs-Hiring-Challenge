@@ -2,19 +2,21 @@
 
 ## The problem, in my words
 
-A city council's accounts team receives hundreds of supplier invoices every week in both digital PDF and scanned image formats. Manual data entry into the payment system is slow and error-prone, and recently resulted in an invoice being paid twice.
+A city council's accounts team receives hundreds of supplier invoices every week, some as digital PDFs and others as scanned documents. Checking and entering all this information manually takes time and can lead to mistakes, including duplicate payments.
 
-SmartDocs addresses this by providing an end-to-end invoice extraction and verification web application. Instead of blindly trusting AI output, SmartDocs pairs structured LLM extraction with deterministic financial/date validation, duplicate invoice detection, and a human-in-the-loop verification workflow so accounts clerks can catch missing fields, math discrepancies, and duplicate bills before any payment is made.
+SmartDocs aims to make this process easier by automatically extracting invoice details and checking them for errors. It verifies important information such as dates, amounts and missing fields, identifies possible duplicate invoices, and highlights anything that needs attention. Instead of relying entirely on AI, it also includes a human review process so accounts staff can check and confirm the information before an invoice moves forward for payment.
 
 ## Questions I asked (and the answers), and questions I'd still ask
 
-*No prior Q&A session was conducted with the hiring team; no responses are invented.*
+1. What formats do you currently receive supplier invoices in, and do they follow a standard layout or vary between suppliers?
 
-Questions I would still ask the council's accounts team:
-1. Which accounting/ERP system will SmartDocs eventually export verified invoices to?
-2. Should credit notes or partial payments be supported in the duplicate-detection rules?
-3. What is the council's retention policy for uploaded supplier invoice documents?
-4. Do different departments require role-based approval thresholds?
+2. Should invoices be matched against existing purchase orders before they can proceed for approval?
+
+3. Is there an existing supplier database that can be used to verify vendor details?
+
+4. What criteria should the application use to identify duplicate invoices, especially when invoice numbers are missing or formatted differently?
+
+5. What types of errors or issues should prevent an invoice from being marked as verified, and which ones can be resolved through manual review?
 
 ## Assumptions I made
 
@@ -122,14 +124,17 @@ SmartDocs Challenge/
 
 ## How I used AI tools
 
-AI coding assistance was used to scaffold the FastAPI routes, Pydantic schemas, React components, and synthetic invoice generator. All validation rules, duplicate-detection logic, security checks, and build/test runs were verified by executing `pytest` and `npm run build` locally.
+I used Google Antigravity as my AI-assisted development tool to plan, build and refine the application. I used the Gemini API for extracting structured information from supplier invoices. Antigravity helped with code generation, debugging and UI improvements. I verified the results using multiple sample invoices, including documents with missing fields, incorrect calculations, duplicate invoices and scanned content. I checked the extracted information against the original documents and tested the validation logic for financial calculations, dates and duplicate detection. I also reviewed the generated code and tested the application's functionality to ensure the expected results.
 
 ## What I'd do next with more time
 
-- Bundle a pure-Python or containerized Tesseract/OCR service for scanned PDFs on Windows without requiring system Tesseract installation.
-- Add user authentication and role-based access control (Clerk vs. Finance Approver).
-- Support batch/multi-file invoice uploads and CSV/JSON export to council ERP systems.
-- Migrate SQLite to PostgreSQL for multi-user production concurrency.
+Implement a feature that highlights the exact portion of the original invoice from which each extracted field was taken, making it easier for reviewers to verify the information.
+
+Further refine the user interface to make it more polished, visually appealing and user-friendly.
+
+Improve the invoice review experience so that accounts staff can review extracted information and identify issues more easily.
+
+Expand testing with more invoice formats and complex real-world scenarios to improve reliability.
 
 ## Demo
 
